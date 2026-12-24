@@ -16,10 +16,11 @@
     .keep { display: flex; gap: 9px; align-items: center; margin: 14px 0 18px } .keep input { width: 20px; height: 20px; accent-color: #b93d36 }
     button { width: 100%; padding: 12px; font: inherit; font-weight: 600; color: #fff; background: #b93d36; border: 2px solid #1c2b33; border-radius: 5px; cursor: pointer } button:disabled { opacity: .6 }
     :focus-visible { outline: 3px solid #f6c244; outline-offset: 2px } #msg { min-height: 1.4em; margin-top: 12px; color: #a2332d }
-    form[hidden] { display: none }
+    form[hidden], #note:empty { display: none } #note { font-size: 20px; text-align: center }
   </style>
 </head>
 <body>
+  <p id="note" role="status"></p>
   <form id="gate" hidden>
     <h1>This road is locked</h1>
     <input type="text" name="username" value="road" autocomplete="username" hidden>
@@ -29,7 +30,31 @@
   </form>
   <script type="module">
     const $ = id => document.getElementById(id), KEY = 'road-key', un = s => Uint8Array.from(atob(s), c => c.charCodeAt(0)), store = { get: () => { try { return localStorage.getItem(KEY) } catch {} }, set: v => { try { v ? localStorage.setItem(KEY, v) : localStorage.removeItem(KEY) } catch {} } }
-    const file = fetch('road.bin', { cache: 'no-cache' }).then(r => { if (!r.ok) throw Error('load'); return r.arrayBuffer() }); file.catch(() => {})
+    // One try at the file: given up when nothing has come in for twelve seconds (or as long as it is told to wait).
+    // roadFile: which version this is, so the game can tell when a newer one is out (src/fresh.js)
+    async function get(cache, ms = 12e3) {
+      const stop = new AbortController(), parts = []; let t; const alive = () => { clearTimeout(t); t = setTimeout(() => stop.abort(), ms) }; alive()
+      try {
+        const r = await fetch('road.bin', { cache, mode: 'same-origin', signal: stop.signal }); if (!r.ok) throw Error('load'); if (stuck) { stuck = false; tell() }
+        for (const rd = r.body.getReader(); ;) { const { done, value } = await rd.read(); if (done) break; parts.push(value); alive() }
+        window.roadFile = { tag: r.headers.get('etag'), at: Date.parse(r.headers.get('last-modified')) }; return await new Blob(parts).arrayBuffer()
+      } finally { clearTimeout(t) }
+    }
+    // An open page comes through here by itself when it switches to a newer version, with nobody there to press refresh. So it never gives up:
+    // the network first, then the copy this device kept, then again every few seconds, and at once when the connection or the person is back.
+    // The second try and those after it wait longer than the first: Safari starts from nothing each time, so on a line with long gaps twelve seconds would never get there.
+    let stuck = false, waiting = false
+    const tell = () => { const p = $($('gate')?.hidden ? 'note' : 'msg'); if (p && waiting) p.textContent = stuck ? 'The road isn’t loading yet. Still trying…' : 'Loading the road…' }
+    const pause = ms => new Promise(z => { const go = () => { clearTimeout(t); removeEventListener('online', go); document.removeEventListener('visibilitychange', go); z() }, t = setTimeout(go, ms); addEventListener('online', go); document.addEventListener('visibilitychange', go) })
+    const file = (async () => {
+      // the kept copy is read before the network is asked: the browser may throw it away when the answer is an error, stops half way or does not come
+      let kept = null; try { kept = await get('only-if-cached') } catch { /* nothing kept */ }
+      for (let n = 0; ; n++) {
+        try { return await get('no-cache', Math.min(30e3, 12e3 * 2 ** n)) } catch { /* no answer */ }
+        if (kept) return kept
+        if (n) { stuck = true; tell(); await pause(Math.min(document.hidden ? 30e3 : 5e3, 1e3 * 2 ** n)) }
+      }
+    })()
     async function open(raw) {
       const buf = await file, key = await crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['decrypt'])
       const gz = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: buf.slice(0, 12) }, key, buf.slice(12)) // throws if the password is wrong
@@ -40,15 +65,16 @@
     }
     const why = e => e.name === 'OperationError' ? 'That password didn’t work. Try again.' : 'The road didn’t load. Check your connection and refresh.'
     $('gate').onsubmit = async e => {
-      e.preventDefault(); $('go').disabled = true; $('msg').textContent = 'Opening…'
+      e.preventDefault(); $('go').disabled = true; $('msg').textContent = 'Opening…'; waiting = true; if (stuck) tell()
       try {
         const base = await crypto.subtle.importKey('raw', new TextEncoder().encode($('pw').value.trim()), 'PBKDF2', false, ['deriveBits'])
         const raw = new Uint8Array(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: un('l4CKTlYHKtHU5O4/0AlUYw=='), iterations: 600000 }, base, 256)), keep = $('keep').checked
         await open(raw); store.set(keep ? btoa(String.fromCharCode(...raw)) : '')
-      } catch (err) { if (!$('gate')) throw err; $('msg').textContent = why(err); $('go').disabled = false; $('pw').select() }
+      } catch (err) { if (!$('gate')) throw err; waiting = false; $('msg').textContent = why(err); $('go').disabled = false; $('pw').select() }
     }
-    const show = m => { $('gate').hidden = false; $('msg').textContent = m ?? ''; $('pw').focus() }, saved = store.get()
-    if (!saved) show(); else open(un(saved)).catch(e => { if (!$('gate')) throw e; if (e.name === 'OperationError') { store.set(''); show() } else show(why(e)) })
+    const show = m => { waiting = false; $('note').textContent = ''; $('gate').hidden = false; $('msg').textContent = m; $('pw').focus() }, saved = store.get()
+    // A remembered password that does not fit is kept: a new one typed in takes its place, and a damaged file does not cost her the old one.
+    if (!saved) show(''); else { waiting = true; setTimeout(tell, 3000); open(un(saved)).catch(e => { if (!$('gate')) throw e; show(e.name === 'OperationError' ? '' : why(e)) }) }
   </script>
 </body>
 </html>
